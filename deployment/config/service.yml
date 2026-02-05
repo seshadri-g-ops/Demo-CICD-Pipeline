@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: universal-cart
+  namespace: universal-cart
+  labels:
+    app: universal-cart
+    version: "1.0.1"
+spec:
+  type: ClusterIP
+
+  selector:
+    app: universal-cart
+
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 8081

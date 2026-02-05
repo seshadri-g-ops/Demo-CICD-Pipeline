@@ -1,0 +1,183 @@
+# You can override the included template(s) by including variable overrides
+# SAST customization: https://docs.gitlab.com/ee/user/application_security/sast/#customizing-the-sast-settings
+# Secret Detection customization: https://docs.gitlab.com/user/application_security/secret_detection/pipeline/configure
+# Dependency Scanning customization: https://docs.gitlab.com/ee/user/application_security/dependency_scanning/#customizing-the-dependency-scanning-settings
+# Container Scanning customization: https://docs.gitlab.com/ee/user/application_security/container_scanning/#customizing-the-container-scanning-settings
+# Note that environment variables can be set in several places
+# See https://docs.gitlab.com/ee/ci/variables/#cicd-variable-precedence
+###################
+#stages:
+#- test
+#- secret-detection
+#sast:
+#  stage: test
+#include:
+#- template: Security/Secret-Detection.gitlab-ci.yml
+#variables:
+#  SECRET_DETECTION_ENABLED: 'true'
+#secret_detection:
+#  stage: secret-detection
+###################
+default:
+  tags:
+    - superapp-runner
+
+stages:
+  - build and test
+  - quality gate
+  - publish
+  - promote dev
+  - promote stg
+  - promote prd
+
+variables:
+  NAMESPACE: universal-cart
+  SERVICE_NAME: universal-cart
+  VERSION: 1.0.1
+  MAVEN_OPTS: "-Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+
+cache:
+  key: universal-cart
+  paths:
+    - .m2/repository/
+
+# ---------------- BUILD ----------------
+
+maven_build_test:
+  image: maven:3.8.3-eclipse-temurin-17
+  stage: build and test
+  script:
+    - echo $GCP_SA > $CI_PIPELINE_ID.json
+    - export GOOGLE_APPLICATION_CREDENTIALS=$CI_PIPELINE_ID.json
+    - mvn --settings ${M2_SETTINGS} clean package
+  artifacts:
+    paths:
+      - target/jacoco.exec
+      - target/classes/
+      - target/generated-sources/
+      - target/maven-status/
+      - target/sunfire-reports/
+      - target/test-classes/
+      - target/generated-test-sources/
+      - target/site/
+      - target/*.jar
+
+# ---------------- SONAR ----------------
+
+sonar_qube:
+  stage: quality gate
+  image: maven:3.8.3-openjdk-17
+  script:
+    - mvn --settings ${M2_SETTINGS} sonar:sonar -Dsonar.qualitygate.timeout=1800 -Dsonar.projectKey=${CI_PROJECT_NAME}
+  dependencies:
+    - maven_build_test
+
+# ---------------- BUILD IMAGE ----------------
+
+Build and Publish Docker Image:
+  variables:
+    IMAGE_NAME: gcr.io/test-oms-dev/universal-cart-service
+  dependencies:
+    - maven_build_test
+  stage: publish
+  image:
+    name: mgit/base:kaniko-executor-debug-stable
+    entrypoint: [ "" ]
+  script:
+    - echo "Preparing JAR for Kaniko..."
+    - ls target/
+    - export GOOGLE_APPLICATION_CREDENTIALS=$APP_DEPLOYER_SA_DEV
+    - |
+      /kaniko/executor \
+        --skip-tls-verify \
+        --context "$CI_PROJECT_DIR" \
+        --dockerfile "$CI_PROJECT_DIR/Dockerfile" \
+        --destination "$IMAGE_NAME:$VERSION-$CI_PIPELINE_ID" \
+        --cache=true \
+        --cache-repo="$IMAGE_NAME-builder"
+  when: manual
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# ---------------- DEPLOY DEV ----------------
+Promote to DEV:
+  variables:
+    IMAGE_NAME: gcr.io/test-oms-dev/universal-cart-service
+    NAMESPACE: universal-cart
+  image: gcr.io/cloud-builders/kubectl
+  stage: promote dev
+  script:
+    - |
+      echo "Deploy to DEV"
+      apt-get update && apt-get install -y curl
+      curl -s https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh | bash
+      chmod +x kustomize
+      mv kustomize /usr/local/bin/kustomize
+      gcloud auth activate-service-account --key-file="$APP_DEPLOYER_SA_DEV"
+      gcloud container clusters get-credentials k8s-tfdev-1jv6 --zone asia-southeast1-a --project test-oms-dev
+      cd .k8s/overlays/dev/universal-cart
+      kustomize edit set image \
+        gcr.io/test-oms-dev/universal-cart-service=gcr.io/test-oms-dev/universal-cart-service:$VERSION-$CI_PIPELINE_ID
+      kubectl apply -k . -n $NAMESPACE
+      kubectl rollout status deployment/universal-cart -n $NAMESPACE --timeout=300s
+  environment:
+    name: development
+  needs:
+    - Build and Publish Docker Image
+  when: manual
+  tags:
+    - superapp-runner
+
+# ---------------- DEPLOY STG ----------------
+
+Promote to STG:
+  variables:
+    IMAGE_NAME_DEV: gcr.io/test-oms-dev/universal-cart-service
+    IMAGE_NAME: gcr.io/test-oms-stg/universal-cart-service
+  image: gcr.io/cloud-builders/kubectl
+  stage: promote stg
+  script:
+    - echo "Deploy to STG"
+    - apt-get update && apt-get install gettext-base -y
+    - gcloud auth activate-service-account --key-file $APP_DEPLOYER_SA_STG
+    - gcloud container images add-tag ${IMAGE_NAME_DEV}:${VERSION}-${CI_PIPELINE_ID} ${IMAGE_NAME}:${VERSION}-${CI_PIPELINE_ID} --quiet
+    - gcloud container clusters get-credentials k8s-tfstg-qeoe --zone asia-southeast1-a --project test-oms-stg
+    - export IMAGE_TAG=$VERSION-$CI_PIPELINE_ID
+    - envsubst < deployment/config/deployment.yml | kubectl apply -n $NAMESPACE -f -
+    - kubectl rollout status deployment/universal-cart -n $NAMESPACE
+  environment:
+    name: staging
+  needs:
+    - Build and Publish Docker Image
+  when: manual
+  tags:
+    - superapp-runner
+
+# ---------------- DEPLOY PRD ----------------
+
+Promote to PRD:
+  variables:
+    IMAGE_NAME_DEV: gcr.io/test-oms-stg/universal-cart-service
+    IMAGE_NAME: gcr.io/test-oms-prd/universal-cart-service
+  image: gcr.io/cloud-builders/kubectl
+  stage: promote prd
+  script:
+    - echo "Deploy to PRD"
+    - apt-get update && apt-get install gettext-base -y
+    - gcloud auth activate-service-account --key-file $APP_DEPLOYER_SA_PRD
+    - gcloud container images add-tag ${IMAGE_NAME_DEV}:${VERSION}-${CI_PIPELINE_ID} ${IMAGE_NAME}:${VERSION}-${CI_PIPELINE_ID} --quiet
+    - gcloud container clusters get-credentials k8s-tfprd-r231 --region asia-southeast1 --project test-oms-prd
+    - export IMAGE_TAG=$VERSION-$CI_PIPELINE_ID
+    - envsubst < deployment/config/deployment.yml | kubectl apply -n $NAMESPACE -f -
+    - kubectl rollout status deployment/universal-cart -n $NAMESPACE
+  environment:
+    name: production
+  needs:
+    - Build and Publish Docker Image
+  when: manual
+  tags:
+    - superapp-runner
